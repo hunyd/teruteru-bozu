@@ -1,0 +1,7 @@
+# 인증키가 들어 있는 로컬 설정 — 절대 커밋하지 않음
+config.local.js
+.dev.vars
+.wrangler/
+node_modules/
+.DS_Store
+.claude/

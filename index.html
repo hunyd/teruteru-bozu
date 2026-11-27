@@ -1,0 +1,1171 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>てるてるぼうず · 실시간 기상</title>
+<script>
+/* =====================================================================
+   설정 — 여기만 바꾸면 됩니다
+   ---------------------------------------------------------------------
+   SERVICE_KEY : 기상청 단기예보 조회서비스 "일반 인증키" (개인 실습용)
+                 ※ 키를 넣은 채로 공개 저장소에 올리지 마세요.
+                    로컬에서는 config.local.js(.gitignore 처리)에 넣는 것을 권장합니다.
+   PROXY_URL   : 공개 배포용 Cloudflare Worker 주소 (예: https://teru-proxy.아이디.workers.dev)
+                 값이 있으면 인증키 대신 프록시로 호출합니다.
+   둘 다 비어 있을 때만 화면에 인증키 입력창이 나타납니다.
+   ===================================================================== */
+var SERVICE_KEY = '';
+var PROXY_URL   = '';
+
+// 로컬(localhost / 파일)에서 열 때만 config.local.js 를 읽어 위 값을 덮어씁니다.
+if (location.protocol === 'file:' || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) {
+  document.write('<script src="config.local.js"><\/script>');
+}
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Yomogi&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --fg:#ece8df; --dim:#7c7973; --faint:#3a3936;
+    --ok:#ece8df; --warn:#e9b85c; --err:#ff6a55;
+    --pad:28px;
+    --safe-b:env(safe-area-inset-bottom,0px);
+    --safe-t:env(safe-area-inset-top,0px);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#000;color:var(--fg);overflow:hidden;
+    font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;-webkit-tap-highlight-color:transparent}
+  #c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+
+  .logo{position:fixed;top:calc(18px + var(--safe-t));left:var(--pad);margin:0;
+    font-family:'Yomogi',cursive;font-weight:400;font-size:32px;line-height:1.1;letter-spacing:.03em;
+    color:#f4f0e6;-webkit-text-stroke:1.3px #f4f0e6;paint-order:stroke fill;user-select:none;pointer-events:none}
+
+  .status{position:fixed;top:calc(26px + var(--safe-t));right:var(--pad);display:flex;align-items:center;gap:8px;
+    font-size:12px;color:var(--dim);pointer-events:none}
+  .status i{width:6px;height:6px;border-radius:50%;background:var(--dim)}
+  .status[data-s="ok"] i{background:var(--ok)}
+  .status[data-s="loading"] i{animation:blink 1s steps(2,start) infinite}
+  .status[data-s="error"]{color:var(--err)} .status[data-s="error"] i{background:var(--err)}
+  .status[data-s="test"]{color:var(--warn)} .status[data-s="test"] i{background:var(--warn)}
+  @keyframes blink{to{visibility:hidden}}
+
+  .hud{position:fixed;left:0;right:0;bottom:0;padding:0 var(--pad) calc(22px + var(--safe-b));
+    padding-top:16px;background:#000;display:flex;flex-direction:column;gap:16px;pointer-events:none}
+  .hud>*{pointer-events:auto}
+  .metrics{display:flex;align-items:flex-end;gap:48px}
+  .metric label{display:block;font-size:12px;color:var(--dim);margin-bottom:8px}
+  .seg{display:flex;gap:2px;margin-left:-5px}
+  .seg button{background:none;border:0;padding:0 5px;margin:0;font:inherit;font-size:26px;line-height:1.2;
+    color:var(--faint);cursor:pointer;transition:color .2s}
+  .seg button:hover{color:var(--dim)}
+  .seg button[aria-checked="true"]{color:var(--fg)}
+  .val{display:flex;align-items:baseline;gap:6px}
+  .val input{width:4.4ch;padding:0;margin:0;background:none;border:0;border-bottom:1px solid transparent;border-radius:0;
+    color:var(--fg);font:inherit;font-size:26px;line-height:1.2;font-variant-numeric:tabular-nums;outline:none;
+    -moz-appearance:textfield;appearance:textfield;cursor:pointer}
+  .val input::-webkit-outer-spin-button,.val input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+  .val input:hover{border-bottom-color:var(--faint)}
+  .val input:focus{border-bottom-color:var(--dim);cursor:text}
+  .val input::placeholder{color:var(--faint)}
+  .unit{font-size:13px;color:var(--dim)}
+  .live{margin-left:auto;align-self:center;background:none;color:var(--fg);border:1px solid var(--faint);
+    border-radius:999px;padding:7px 14px;font:inherit;font-size:12px;cursor:pointer}
+  .live:hover{border-color:var(--dim)}
+  .live[hidden]{display:none}
+
+  .info{display:flex;flex-wrap:wrap;gap:6px 22px;font-size:13px;color:var(--dim);padding-right:104px;min-height:28px;align-items:center}
+  .info b{font-weight:400;color:var(--fg);font-variant-numeric:tabular-nums}
+
+  .kogl{position:fixed;z-index:2;right:var(--pad);bottom:calc(22px + var(--safe-b));width:80px;display:block;line-height:0}
+  .kogl img{width:80px;height:auto;display:block}
+  .kogl img:not([src]),.kogl img[src=""]{display:none}
+  .kogl-ph{display:flex;align-items:center;justify-content:center;width:80px;height:28px;border:1px dashed var(--faint);
+    font-size:10px;line-height:1;color:var(--dim);text-decoration:none}
+  .kogl img[src]:not([src=""])+.kogl-ph{display:none}
+
+  .keybox{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.72)}
+  .keybox[hidden]{display:none}
+  .keybox form{width:min(420px,100%);background:#0b0b0b;border:1px solid #222;padding:24px;display:flex;flex-direction:column;gap:12px}
+  .keybox h2{margin:0;font-size:16px;font-weight:600}
+  .keybox p{margin:0;font-size:13px;line-height:1.6;color:var(--dim)}
+  .keybox p.err{color:var(--err)}
+  .keybox input{width:100%;padding:11px 12px;background:#000;border:1px solid #2c2c2c;color:var(--fg);font:inherit;font-size:13px;
+    font-family:ui-monospace,Menlo,monospace;outline:none}
+  .keybox input:focus{border-color:#555}
+  .keybox button{padding:11px;background:var(--fg);color:#000;border:0;font:inherit;font-size:14px;font-weight:600;cursor:pointer}
+  .keybox a{color:var(--fg)}
+
+  @media (max-width:640px){
+    :root{--pad:18px}
+    .logo{font-size:25px;-webkit-text-stroke-width:1px}
+    .status{top:calc(56px + var(--safe-t));left:var(--pad);right:auto}
+    .hud{gap:12px;padding-top:12px;padding-bottom:calc(16px + var(--safe-b))}
+    .metrics{gap:0;justify-content:space-between;flex-wrap:wrap;row-gap:12px}
+    .metric label{font-size:11px;margin-bottom:6px}
+    .seg button{font-size:19px;padding:0 4px}
+    .val input{font-size:19px}
+    .unit{font-size:11px}
+    .live{position:absolute;right:var(--pad);top:-38px;margin:0;background:#000}
+    .info{font-size:11.5px;gap:4px 12px;padding-right:92px}
+    .kogl{bottom:calc(16px + var(--safe-b))}
+  }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<canvas id="c" aria-label="테루테루보즈 3D 화면"></canvas>
+
+<h1 class="logo">てるてるぼうず</h1>
+<div class="status" id="status" data-s="loading" role="status" aria-live="polite"><i></i><span>준비 중</span></div>
+
+<footer class="hud">
+  <div class="metrics">
+    <div class="metric">
+      <label id="lb-pty">강수 형태</label>
+      <div class="seg" role="radiogroup" aria-labelledby="lb-pty">
+        <button type="button" role="radio" data-pty="clear" aria-checked="true">맑음</button>
+        <button type="button" role="radio" data-pty="rain" aria-checked="false">비</button>
+        <button type="button" role="radio" data-pty="snow" aria-checked="false">눈</button>
+      </div>
+    </div>
+    <div class="metric">
+      <label for="in-rn1">강수량</label>
+      <div class="val"><input id="in-rn1" type="number" inputmode="decimal" min="0" max="150" step="0.1" placeholder="—"><span class="unit">mm/h</span></div>
+    </div>
+    <div class="metric">
+      <label for="in-wsd">풍속</label>
+      <div class="val"><input id="in-wsd" type="number" inputmode="decimal" min="0" max="60" step="0.1" placeholder="—"><span class="unit">m/s</span></div>
+    </div>
+    <button type="button" class="live" id="btn-live" hidden>실시간 복귀</button>
+  </div>
+  <div class="info">
+    <span id="i-region">위치 확인 중</span>
+    <span>현재 시각 <b id="i-now">--</b></span>
+    <span>관측 시각 <b id="i-obs">--</b></span>
+  </div>
+</footer>
+
+<a class="kogl" href="https://www.data.go.kr/data/15084084/openapi.do" target="_blank" rel="noopener"
+   title="출처: 기상청 단기예보 조회서비스 (공공데이터포털)">
+  <!-- 공공누리 라이선스 이미지: 아래 src 에 data URI(base64)로 넣습니다 -->
+  <img id="kogl-img" alt="공공누리 공공저작물 자유이용허락 — 출처: 기상청" src="">
+  <span class="kogl-ph">공공누리 이미지</span>
+</a>
+
+<div class="keybox" id="keybox" hidden>
+  <form id="keyform" autocomplete="off">
+    <h2>기상청 인증키 입력</h2>
+    <p>공공데이터포털에서 발급받은 <a href="https://www.data.go.kr/data/15084084/openapi.do" target="_blank" rel="noopener">기상청 단기예보 조회서비스</a> 일반 인증키를 입력하세요. 키는 이 브라우저에만 저장됩니다.</p>
+    <p class="err" id="key-err" hidden></p>
+    <input id="key-in" spellcheck="false" placeholder="일반 인증키 (Encoding 또는 Decoding)" aria-label="일반 인증키">
+    <button type="submit">연결</button>
+  </form>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ==================== 공통 ==================== */
+const $ = (s) => document.querySelector(s);
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (t) => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+const pad = (n) => String(n).padStart(2, '0');
+const RN_MAX = 150, WS_MAX = 60;
+const logN = (v, max) => Math.log1p(clamp(v || 0, 0, max)) / Math.log1p(max);   // 로그 스케일 0~1
+
+/* ==================== 기기 성능 등급 ==================== */
+const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+  (navigator.maxTouchPoints > 1 && Math.min(screen.width, screen.height) < 820);
+const cores = navigator.hardwareConcurrency || 4;
+const mem = navigator.deviceMemory || 4;
+let tier = 'high';
+if (isMobile) tier = cores >= 8 && mem >= 6 ? 'mid' : 'low';
+else if (cores <= 4 || mem <= 4) tier = 'mid';
+const Q = {
+  high: { seg: 72, ds: 0.05,  rain: 2600, snow: 1800, dpr: 2,    shadow: 2048, iter: 12, tex: 2048, warm: 240 },
+  mid:  { seg: 56, ds: 0.06,  rain: 1600, snow: 1200, dpr: 1.5,  shadow: 1024, iter: 10, tex: 2048, warm: 180 },
+  low:  { seg: 40, ds: 0.075, rain: 900,  snow: 700,  dpr: 1.25, shadow: 1024, iter: 7,  tex: 1024, warm: 120 },
+}[tier];
+
+/* ==================== 렌더러 / 씬 ==================== */
+const canvas = $('#c');
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: tier !== 'low', powerPreference: 'high-performance' });
+} catch (e) {
+  setStatus('error', '이 기기에서는 3D 화면을 표시할 수 없습니다');
+  throw e;
+}
+let pixelRatio = Math.min(window.devicePixelRatio || 1, Q.dpr);
+renderer.setPixelRatio(pixelRatio);
+renderer.setClearColor(0x000000, 1);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 100);
+const camTarget = new THREE.Vector3();
+
+// 조명: 천의 주름과 곡면 음영이 드러나도록 키 + 림 + 약한 필
+scene.add(new THREE.HemisphereLight(0xfff4e6, 0x0b0b0b, 0.45));
+const key = new THREE.DirectionalLight(0xfff1de, 2.6);
+key.position.set(1.6, 8.5, 3.2);
+key.castShadow = true;
+key.shadow.mapSize.set(Q.shadow, Q.shadow);
+Object.assign(key.shadow.camera, { left: -3.2, right: 3.2, top: 3.2, bottom: -3.2, near: 2, far: 20 });
+key.shadow.bias = -0.0006;
+key.shadow.normalBias = 0.025;
+key.shadow.radius = 5;
+scene.add(key, key.target);
+const rim = new THREE.DirectionalLight(0xd6dcff, 1.3);
+rim.position.set(-3.5, 2.5, -4);
+scene.add(rim);
+const fill = new THREE.DirectionalLight(0xffffff, 0.35);
+fill.position.set(-4, 1, 5);
+scene.add(fill);
+
+// 바닥 그림자: 배경(#000)보다 약간 밝은 다크 그레이
+const GROUND_Y = -1.4;
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(40, 40),
+  new THREE.ShadowMaterial({ color: 0x232323, opacity: 1, toneMapped: false })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = GROUND_Y;
+ground.receiveShadow = true;
+scene.add(ground);
+
+/* ==================== 테루테루보즈 형태 상수 ==================== */
+// 한 장의 원형 천(반지름 S_MAX)을 머리 공 위에 씌우고 목에서 실로 묶은 구조
+const RH = 0.42;                    // 머리(속 공) 반지름 — 몸통보다 작게
+const TH_A = 2.3;                   // 이 극각까지는 머리 구면을 그대로 따름
+const TH_N = 2.68;                  // 목(묶는 실) 위치 극각
+const R_TIE = 0.15;                 // 실로 조인 목 반지름
+const Y_TIE = RH * Math.cos(TH_N) - 0.005;
+const S_N = RH * TH_N;              // 천 중심 → 목까지 거리
+const SKIRT = 1.45;                 // 목 아래 치마 길이
+const S_MAX = S_N + SKIRT;
+const UVK = 0.49 / S_MAX;           // 평면 천 좌표 → UV
+const HEAD_Y = 1.08;                // 머리 중심의 정지 높이(월드)
+const G = 14;                       // 시각화용 중력 가속도
+
+/* ==================== 천 텍스처 (직조 + 섬유 + 박음질 얼굴) ==================== */
+function makeWeaveNormal() {
+  // 평직(plain weave) 높이맵 → 노멀맵, 타일 반복용
+  const S = 256, N = 16, per = S / N;
+  const h = new Float32Array(S * S);
+  const jw = Array.from({ length: N }, () => 0.85 + Math.random() * 0.3);
+  const jf = Array.from({ length: N }, () => 0.85 + Math.random() * 0.3);
+  const bump = (t) => Math.pow(Math.max(0, Math.sin(Math.PI * t)), 0.55);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const cx = (x / per) | 0, cy = (y / per) | 0;
+    const fx = (x % per + 0.5) / per, fy = (y % per + 0.5) / per;
+    const over = (cx + cy) & 1;
+    const warp = bump(fx) * jw[cx], weft = bump(fy) * jf[cy];
+    const warpH = warp * (over ? 0.62 + 0.38 * bump(fy) : 0.38 + 0.12 * (1 - bump(fy)));
+    const weftH = weft * (over ? 0.38 + 0.12 * (1 - bump(fx)) : 0.62 + 0.38 * bump(fx));
+    let v = Math.max(warpH, weftH);
+    // 실의 꼬임(트위스트)과 미세 섬유
+    const tw = over ? Math.sin((fy * 3.0 + fx * 1.2) * Math.PI * 2) : Math.sin((fx * 3.0 + fy * 1.2) * Math.PI * 2);
+    v += 0.05 * tw * v + (Math.random() - 0.5) * 0.06;
+    h[y * S + x] = v;
+  }
+  const c = document.createElement('canvas'); c.width = c.height = S;
+  const ctx = c.getContext('2d'); const img = ctx.createImageData(S, S);
+  const at = (x, y) => h[((y + S) % S) * S + ((x + S) % S)];
+  const k = 2.4;
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const dx = (at(x + 1, y) - at(x - 1, y)) * k, dy = (at(x, y + 1) - at(x, y - 1)) * k;
+    let nx = -dx, ny = dy, nz = 1; const l = Math.hypot(nx, ny, nz); nx /= l; ny /= l; nz /= l;
+    const o = (y * S + x) * 4;
+    img.data[o] = (nx * 0.5 + 0.5) * 255; img.data[o + 1] = (ny * 0.5 + 0.5) * 255; img.data[o + 2] = (nz * 0.5 + 0.5) * 255; img.data[o + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.NoColorSpace;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return t;
+}
+const WEAVE_REPEAT = 22;
+
+// 얼굴 좌표(머리 반지름 단위, 정면) → 텍스처 픽셀
+const FACE_TILT = 0.06;
+function faceToPx(fx, fy, T) {
+  const z = Math.sqrt(Math.max(0, 1 - fx * fx - fy * fy));
+  const y = fy * Math.cos(FACE_TILT) - z * Math.sin(FACE_TILT);
+  const zz = fy * Math.sin(FACE_TILT) + z * Math.cos(FACE_TILT);
+  const th = Math.acos(clamp(y, -1, 1)), ph = Math.atan2(fx, zz);
+  const s = th * RH;
+  return [(0.5 + s * Math.sin(ph) * UVK) * T, (1 - (0.5 + s * Math.cos(ph) * UVK)) * T];
+}
+
+// へのへのもへ 글자 획 (글자 상자 -0.5~0.5, 위가 +y)
+const GLYPH = {
+  he: [[[-0.5, -0.14], [-0.26, 0.12], [-0.12, 0.22], [0.0, 0.17], [0.22, 0.01], [0.5, -0.25]]],
+  no: [[[0.06, 0.34], [0.03, 0.08], [-0.05, -0.18], [-0.18, -0.38], [-0.33, -0.33], [-0.44, -0.1], [-0.42, 0.18],
+        [-0.24, 0.4], [0.04, 0.46], [0.32, 0.36], [0.46, 0.1], [0.42, -0.2], [0.24, -0.4], [0.06, -0.46]]],
+  mo: [[[-0.05, 0.5], [-0.11, 0.2], [-0.15, -0.12], [-0.11, -0.36], [0.04, -0.47], [0.24, -0.43], [0.36, -0.28], [0.38, -0.14]],
+       [[-0.4, 0.21], [-0.05, 0.24], [0.3, 0.27]],
+       [[-0.44, -0.04], [-0.05, -0.01], [0.34, 0.02]]],
+};
+// 날씨별 표정: 글자(へのへのもへ)는 그대로 두고 기울기·크기·위치만 바꿉니다
+// 맑음(웃음) → 비(찡그림) → 눈(가장 찌그러짐) 순으로 일그러집니다
+// brow/eye: [y, 기울기 또는 크기, 가로 배율, 세로 배율], mouth: [y, 크기, 가로 배율, 세로 배율, 회전]
+const EXPRESSIONS = {
+  // 맑음: 눈썹을 올리고 입 へ를 뒤집어(∨) 웃는 얼굴
+  clear: { brow: [0.56, 0.08, 1, 1], eye: [0.2, 0.36, 1, 1], mouth: [-0.36, 0.56, 1, 0.8, Math.PI] },
+  // 비: 눈썹 안쪽이 올라간 울상, 눈은 조금 가늘게, 입은 깊은 へ
+  rain:  { brow: [0.5, 0.5, 1, 1], eye: [0.17, 0.34, 1, 0.8], mouth: [-0.38, 0.52, 1, 1.35, 0] },
+  // 눈: 눈썹을 세게 찌푸리고 눈을 찡그린, 가장 찌그러진 얼굴
+  snow:  { brow: [0.45, -0.55, 0.95, 1.1], eye: [0.17, 0.36, 1.1, 0.45], mouth: [-0.37, 0.46, 0.85, 1.75, 0] },
+};
+function faceLayout(name) {
+  const e = EXPRESSIONS[name];
+  const [by, br, bsx, bsy] = e.brow, [ey, es, esx, esy] = e.eye, [my, ms, msx, msy, mr] = e.mouth;
+  return [
+    ['he', -0.37, by, 0.4, br, bsx, bsy], ['he', 0.37, by, 0.4, -br, bsx, bsy],   // 눈썹 へ (좌우 대칭 기울기)
+    ['no', -0.35, ey, es, 0, esx, esy], ['no', 0.35, ey, es, 0, esx, esy],         // 눈 の
+    ['mo', 0, -0.06, 0.34, 0, 1, 1],                                               // 코 も
+    ['he', 0, my, ms, mr, msx, msy],                                               // 입 へ  (턱 じ 제외)
+  ];
+}
+function expressionFor(w) {
+  return w.pty === 'rain' ? 'rain' : w.pty === 'snow' ? 'snow' : 'clear';
+}
+
+function catmull(pts, n = 10) {
+  if (pts.length < 3) return pts.slice();
+  const out = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1] || pts[i], p1 = pts[i], p2 = pts[i + 1], p3 = pts[i + 2] || p2;
+    for (let k = 0; k < n; k++) {
+      const t = k / n, t2 = t * t, t3 = t2 * t;
+      out.push([0, 1].map((a) => 0.5 * (2 * p1[a] + (-p0[a] + p2[a]) * t + (2 * p0[a] - 5 * p1[a] + 4 * p2[a] - p3[a]) * t2 + (-p0[a] + 3 * p1[a] - 3 * p2[a] + p3[a]) * t3)));
+    }
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
+function drawStitches(ctx, T, face) {
+  // 박음질(backstitch): 바늘땀이 끝과 끝으로 이어지는 검은 실
+  const SL = 0.058, GAP = 0.011, TW = 0.034;
+  const map = (p) => faceToPx(p[0], p[1], T);
+  const poly = (pts) => { ctx.beginPath(); pts.forEach((p, i) => { const q = map(p); i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); }); ctx.closePath(); };
+  for (const [g, cx, cy, sc, rot, gsx, gsy] of face) for (const stroke of GLYPH[g]) {
+    const cr = Math.cos(rot), sr = Math.sin(rot);
+    const path = catmull(stroke.map(([x, y]) => { x *= gsx; y *= gsy; return [cx + (x * cr - y * sr) * sc, cy + (x * sr + y * cr) * sc]; }), 12);
+    const cum = [0];
+    for (let i = 1; i < path.length; i++) cum.push(cum[i - 1] + Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]));
+    const len = cum[cum.length - 1];
+    const at = (d) => { let i = 1; while (i < cum.length - 1 && cum[i] < d) i++; const t = (d - cum[i - 1]) / (cum[i] - cum[i - 1] || 1); return [lerp(path[i - 1][0], path[i][0], t), lerp(path[i - 1][1], path[i][1], t)]; };
+    const m = Math.max(1, Math.round(len / (SL + GAP))), u = len / m;
+    for (let k = 0; k < m; k++) {
+      const j = () => (Math.random() - 0.5) * 0.006;
+      const a = at(k * u + GAP / 2), b = at((k + 1) * u - GAP / 2);
+      a[0] += j(); a[1] += j(); b[0] += j(); b[1] += j();
+      let dx = b[0] - a[0], dy = b[1] - a[1]; const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
+      const nx = -dy, ny = dx, hw = TW * 0.5 * (0.9 + Math.random() * 0.2);
+      const lens = (ox, oy, wmul) => {
+        const pts = [];
+        for (let i = 0; i <= 10; i++) { const t = i / 10, w = hw * wmul * Math.pow(Math.sin(Math.PI * t), 0.4); pts.push([lerp(a[0], b[0], t) + nx * w + ox, lerp(a[1], b[1], t) + ny * w + oy]); }
+        for (let i = 10; i >= 0; i--) { const t = i / 10, w = hw * wmul * Math.pow(Math.sin(Math.PI * t), 0.4); pts.push([lerp(a[0], b[0], t) - nx * w + ox, lerp(a[1], b[1], t) - ny * w + oy]); }
+        return pts;
+      };
+      // 천이 실에 눌린 그림자
+      ctx.fillStyle = 'rgba(40,30,20,0.22)'; poly(lens(0.004, -0.006, 1.35)); ctx.fill();
+      // 실 본체
+      ctx.fillStyle = '#151413'; poly(lens(0, 0, 1)); ctx.fill();
+      // 실 꼬임 하이라이트
+      ctx.strokeStyle = 'rgba(255,255,255,0.13)';
+      const pa = map(a), pb = map(b); const pxs = Math.hypot(pb[0] - pa[0], pb[1] - pa[1]) / dl;
+      ctx.lineWidth = Math.max(0.6, hw * pxs * 0.35);
+      for (let i = 1; i <= 3; i++) {
+        const t = i / 4, c = [lerp(a[0], b[0], t), lerp(a[1], b[1], t)];
+        const p1 = map([c[0] + nx * hw * 0.6 - dx * hw * 0.5, c[1] + ny * hw * 0.6 - dy * hw * 0.5]);
+        const p2 = map([c[0] - nx * hw * 0.6 + dx * hw * 0.5, c[1] - ny * hw * 0.6 + dy * hw * 0.5]);
+        ctx.beginPath(); ctx.moveTo(p1[0], p1[1]); ctx.lineTo(p2[0], p2[1]); ctx.stroke();
+      }
+      // 바늘 구멍
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      for (const e of [a, b]) { const q = map(e); ctx.beginPath(); ctx.arc(q[0], q[1], Math.max(0.6, hw * pxs * 0.45), 0, Math.PI * 2); ctx.fill(); }
+    }
+  }
+}
+
+// 천 바탕(직조·섬유)은 한 번만 만들고, 표정마다 박음질만 다시 그려 캐시
+let clothBase = null;
+const faceTex = {};
+function makeClothBase() {
+  const T = Q.tex;
+  const c = document.createElement('canvas'); c.width = c.height = T;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#efebe2'; ctx.fillRect(0, 0, T, T);
+  // 실 굵기 불균일(슬럽): 노멀맵의 실 간격과 맞춘 가로/세로 줄
+  const per = T / (WEAVE_REPEAT * 16);
+  for (let i = 0; i * per < T; i++) {
+    const a = (Math.random() - 0.5) * 0.07;
+    ctx.fillStyle = a > 0 ? `rgba(255,255,250,${a})` : `rgba(90,80,65,${-a})`;
+    ctx.fillRect(0, i * per, T, per);
+    const b = (Math.random() - 0.5) * 0.07;
+    ctx.fillStyle = b > 0 ? `rgba(255,255,250,${b})` : `rgba(90,80,65,${-b})`;
+    ctx.fillRect(i * per, 0, per, T);
+  }
+  // 미세 섬유(보풀)
+  const n = T * T / 140;
+  for (let i = 0; i < n; i++) {
+    const x = Math.random() * T, y = Math.random() * T, l = 1 + Math.random() * per * 1.4, ang = Math.random() * Math.PI;
+    ctx.strokeStyle = Math.random() < 0.5 ? 'rgba(120,108,90,0.07)' : 'rgba(255,255,255,0.09)';
+    ctx.lineWidth = 0.6;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.cos(ang) * l, y + Math.sin(ang) * l); ctx.stroke();
+  }
+  return c;
+}
+function clothTexture(expr) {
+  if (faceTex[expr]) return faceTex[expr];
+  if (!clothBase) clothBase = makeClothBase();
+  const T = Q.tex, c = document.createElement('canvas'); c.width = c.height = T;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(clothBase, 0, 0);
+  drawStitches(ctx, T, faceLayout(expr));
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  faceTex[expr] = t;
+  return t;
+}
+
+let currentExpr = 'clear';
+const clothMat = new THREE.MeshPhysicalMaterial({
+  map: clothTexture('clear'),
+  normalMap: makeWeaveNormal(),
+  normalScale: new THREE.Vector2(0.55, 0.55),
+  roughness: 0.93,
+  metalness: 0,
+  sheen: 1,
+  sheenRoughness: 0.55,
+  sheenColor: new THREE.Color(0xfff8ee),
+  side: THREE.DoubleSide,
+});
+clothMat.normalMap.repeat.set(WEAVE_REPEAT, WEAVE_REPEAT);
+
+/* ==================== 천 메시 + Verlet 시뮬레이션 ==================== */
+const SEG = Q.seg;
+const nH = Math.max(8, Math.round(S_N / Q.ds));     // 0..nH : 머리~목 (운동학적으로 머리에 고정)
+const nS = Math.max(8, Math.round(SKIRT / Q.ds));   // 목 아래 치마 링 수 (시뮬레이션)
+const NR = nH + nS;
+const ringS = new Float32Array(NR + 1);
+for (let i = 0; i <= NR; i++) ringS[i] = i <= nH ? (S_N * i) / nH : S_N + (SKIRT * (i - nH)) / nS;
+const NP = 1 + NR * SEG;
+const id = (i, j) => (i === 0 ? 0 : 1 + (i - 1) * SEG + (((j % SEG) + SEG) % SEG));
+
+const P = new Float32Array(NP * 3);    // 현재 위치 (월드)
+const PP = new Float32Array(NP * 3);   // 이전 위치 (Verlet)
+const LOC = new Float32Array(NP * 3);  // 인형 좌표계 기준 정지 형태
+const FLAT = new Float32Array(NP * 2); // 펼친 천 좌표 (정지 길이 기준)
+const INV = new Float32Array(NP);      // 1 = 시뮬레이션, 0 = 고정
+const UV = new Float32Array(NP * 2);
+const ringOf = new Int32Array(NP), segOf = new Int32Array(NP);
+
+for (let i = 0; i <= NR; i++) {
+  const s = ringS[i];
+  for (let j = 0; j < (i === 0 ? 1 : SEG); j++) {
+    const k = id(i, j), ph = (j / SEG) * Math.PI * 2;
+    const sx = Math.sin(ph), cz = Math.cos(ph);
+    let x, y, z;
+    if (i <= nH) {
+      const th = s / RH;
+      x = RH * Math.sin(th) * sx; y = RH * Math.cos(th); z = RH * Math.sin(th) * cz;
+      if (th > TH_A) {                       // 목으로 모아 묶이는 구간
+        const t = smooth((th - TH_A) / (TH_N - TH_A));
+        x = lerp(x, R_TIE * sx, t); y = lerp(y, Y_TIE, t); z = lerp(z, R_TIE * cz, t);
+      }
+    } else {                                  // 치마 초기 형태 (주름 씨앗 포함)
+      const t = s - S_N, kk = Math.min(1, t / 0.25);
+      const fold = 0.6 * Math.sin(ph * 7 + 0.4) + 0.4 * Math.sin(ph * 12 + 1.7) + 0.25 * Math.sin(ph * 17 + 4.1);
+      const r = R_TIE + 0.02 + t * 0.3 + 0.05 * kk * fold;
+      x = r * sx; y = Y_TIE - 0.02 - t * 0.9; z = r * cz;
+    }
+    LOC.set([x, y, z], k * 3);
+    FLAT[k * 2] = s * sx; FLAT[k * 2 + 1] = s * cz;
+    UV[k * 2] = 0.5 + s * sx * UVK; UV[k * 2 + 1] = 0.5 + s * cz * UVK;
+    INV[k] = i > nH ? 1 : 0;
+    ringOf[k] = i; segOf[k] = j;
+  }
+}
+
+// 거리 제약: 0 방사, 1 링, 2 전단, 3 방사 굽힘, 4 링 굽힘
+const cA = [], cB = [], cR = [], cG = [];
+function addC(a, b, g) {
+  if (!INV[a] && !INV[b]) return;
+  cA.push(a); cB.push(b); cG.push(g);
+  cR.push(Math.hypot(FLAT[a * 2] - FLAT[b * 2], FLAT[a * 2 + 1] - FLAT[b * 2 + 1]));
+}
+for (let i = Math.max(1, nH - 1); i <= NR; i++) for (let j = 0; j < SEG; j++) {
+  if (i + 1 <= NR) addC(id(i, j), id(i + 1, j), 0);
+  if (i > nH) addC(id(i, j), id(i, j + 1), 1);
+  if (i >= nH && i + 1 <= NR) { addC(id(i, j), id(i + 1, j + 1), 2); addC(id(i, j + 1), id(i + 1, j), 2); }
+  if (i + 2 <= NR) addC(id(i, j), id(i + 2, j), 3);
+  if (i > nH) addC(id(i, j), id(i, j + 2), 4);
+}
+const NC = cA.length;
+const CA = Int32Array.from(cA), CB = Int32Array.from(cB), CR = Float32Array.from(cR), CG = Uint8Array.from(cG);
+const kComp = new Float32Array([0.9, 0.02, 0.02, 0.3, 0.01]);  // 압축 강성 (늘어남은 항상 1)
+
+// 삼각형
+const tris = [];
+for (let j = 0; j < SEG; j++) tris.push(0, id(1, j), id(1, j + 1));
+for (let i = 1; i < NR; i++) for (let j = 0; j < SEG; j++) {
+  const a = id(i, j), b = id(i, j + 1), c = id(i + 1, j), d = id(i + 1, j + 1);
+  tris.push(a, c, d, a, d, b);
+}
+const windTris = [];
+for (let t = 0; t < tris.length; t += 3) if (INV[tris[t]] || INV[tris[t + 1]] || INV[tris[t + 2]]) windTris.push(tris[t], tris[t + 1], tris[t + 2]);
+const WT = Int32Array.from(windTris);
+const WA = new Float32Array(NP * 3), WC = new Float32Array(NP);
+
+const clothGeo = new THREE.BufferGeometry();
+const posAttr = new THREE.BufferAttribute(P, 3).setUsage(THREE.DynamicDrawUsage);
+clothGeo.setAttribute('position', posAttr);
+clothGeo.setAttribute('uv', new THREE.BufferAttribute(UV, 2));
+clothGeo.setIndex(tris);
+const cloth = new THREE.Mesh(clothGeo, clothMat);
+cloth.castShadow = true;
+cloth.receiveShadow = true;
+cloth.frustumCulled = false;
+scene.add(cloth);
+
+/* ==================== 매달린 인형(강체 진자) ==================== */
+const swing = new THREE.Group(); swing.rotation.order = 'ZXY'; scene.add(swing);
+const doll = new THREE.Group(); swing.add(doll);
+const threadMat = new THREE.MeshStandardMaterial({ color: 0xd9cfbd, roughness: 0.85 });
+const hang = new THREE.Mesh(new THREE.CylinderGeometry(0.007, 0.007, 1, 6), threadMat);
+hang.castShadow = true; swing.add(hang);
+// 목을 묶은 실 + 매듭
+const tie = new THREE.Mesh(new THREE.TorusGeometry(R_TIE + 0.014, 0.017, 8, 56), threadMat);
+tie.rotation.x = Math.PI / 2; tie.position.y = Y_TIE; tie.castShadow = true; doll.add(tie);
+const knot = new THREE.Mesh(new THREE.SphereGeometry(0.03, 12, 10), threadMat);
+knot.position.set(0.03, Y_TIE, R_TIE + 0.02); knot.castShadow = true; doll.add(knot);
+for (const [ang, len] of [[0.35, 0.2], [-0.15, 0.16]]) {
+  const end = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.006, len, 5), threadMat);
+  end.geometry.translate(0, -len / 2, 0);
+  end.position.copy(knot.position).add(new THREE.Vector3(0, 0, 0.01));
+  end.rotation.set(0.25, 0, ang); end.castShadow = true; doll.add(end);
+}
+
+const pend = { x: 0, vx: 0, z: 0, vz: 0, yaw: 0, vyaw: 0, L: 2.3, pivotY: HEAD_Y + RH + 1.3 };
+function setPivot(py) {
+  pend.pivotY = py;
+  const strL = py - HEAD_Y - RH;
+  swing.position.set(0, py, 0);
+  doll.position.set(0, -(strL + RH), 0);
+  hang.scale.y = strL; hang.position.y = -strL / 2;
+  pend.L = strL + RH + 0.55;
+}
+setPivot(pend.pivotY);
+swing.updateMatrixWorld(true);
+
+/* ==================== 기상 → 물성 매핑 ==================== */
+const W = { wet: 0, ws: 0, rn: 0, speed: 0, eff: 0, dirX: 1, dirZ: 0, rho: 1, rainAmt: 0, snowAmt: 0 };
+const target = { pty: 'clear', rn1: 0, wsd: 0 };
+function updateWeatherParams(dt, t) {
+  const rnN = logN(target.rn1, RN_MAX), wsN = logN(target.wsd, WS_MAX);
+  const wetT = target.pty === 'rain' ? 0.35 + 0.65 * rnN : target.pty === 'snow' ? 0.12 * rnN : 0;
+  W.wet += (wetT - W.wet) * Math.min(1, dt * 0.9);
+  W.ws += (wsN - W.ws) * Math.min(1, dt * 2);
+  W.rn += (rnN - W.rn) * Math.min(1, dt * 2);
+  W.rainAmt += ((target.pty === 'rain' ? 1 : 0) - W.rainAmt) * Math.min(1, dt * 2);
+  W.snowAmt += ((target.pty === 'snow' ? 1 : 0) - W.snowAmt) * Math.min(1, dt * 2);
+
+  W.speed = 0.25 + 25 * W.ws;                                      // 시뮬레이션 풍속
+  const gust = (Math.sin(t * 0.83) + 0.6 * Math.sin(t * 2.17 + 1.3) + 0.35 * Math.sin(t * 4.9 + 0.7)) / 1.95;
+  W.eff = W.speed * (1 + (0.2 + 0.3 * W.ws) * gust);
+  const ang = 0.3 * Math.sin(t * 0.13) + 0.15 * Math.sin(t * 0.41 + 2);
+  W.dirX = Math.cos(ang); W.dirZ = Math.sin(ang) * 0.6;
+
+  // 젖음: 무게↑ 중력↑ 감쇠↑ 탄성↓
+  W.rho = 1 + 1.8 * W.wet;
+  W.gMul = 1 + 0.9 * W.wet;
+  W.damp = 0.012 + 0.022 * W.wet;
+  W.kShape = 0.006 - 0.004 * W.wet;
+  kComp[3] = 0.3 - 0.22 * W.wet;
+  kComp[4] = 0.012 - 0.01 * W.wet;
+
+  // 젖은 천: 어두워지고 광택이 생기며 섬유결이 눌림
+  const w = W.wet;
+  clothMat.color.setRGB(lerp(1, 0.74, w), lerp(1, 0.73, w), lerp(1, 0.7, w));
+  clothMat.roughness = lerp(0.93, 0.55, w);
+  clothMat.sheen = lerp(1, 0.35, w);
+  clothMat.clearcoat = 0.25 * w;
+  clothMat.clearcoatRoughness = 0.5;
+  clothMat.normalScale.setScalar(lerp(0.55, 0.28, w));
+}
+
+/* ==================== 시뮬레이션 스텝 ==================== */
+const _m = new THREE.Matrix4();
+let simTime = 0;
+function stepPendulum(dt, t) {
+  // 줄 길이(화면 비율에 따라 달라짐)와 무관하게 인형의 좌우 이동 폭이 화면 안에 머물도록 최대 기울기를 정함
+  const maxA = Math.min(0.72, Math.asin(Math.min(1, 1.05 / pend.L)));
+  const aw = 0.012 * W.eff * W.eff / Math.sqrt(W.rho) * (maxA / 0.72);
+  const turb = W.speed * 0.04 * Math.sin(t * 0.7 + 1.1);
+  const fx = aw * W.dirX, fz = aw * W.dirZ + turb;
+  const dP = 0.55 + 0.4 * W.wet;
+  pend.vx += ((-G * Math.sin(pend.x) + fx * Math.cos(pend.x)) / pend.L - dP * pend.vx) * dt;
+  pend.vz += ((-G * Math.sin(pend.z) + fz * Math.cos(pend.z)) / pend.L - dP * pend.vz) * dt;
+  pend.x += pend.vx * dt; pend.z += pend.vz * dt;
+  // 과도한 기울기 제한 (화면 밖 이탈 방지)
+  if (Math.abs(pend.x) > maxA) { pend.x = Math.sign(pend.x) * maxA; pend.vx *= -0.2; }
+  if (Math.abs(pend.z) > maxA * 0.6) { pend.z = Math.sign(pend.z) * maxA * 0.6; pend.vz *= -0.2; }
+  const yawT = (0.08 + 0.5 * W.ws) * Math.sin(t * 0.31) * Math.sin(t * 0.07 + 1);
+  pend.vyaw += ((yawT - pend.yaw) * 1.6 - 0.9 * pend.vyaw) * dt;
+  pend.yaw += pend.vyaw * dt;
+  swing.rotation.set(-pend.z, pend.yaw, pend.x);
+  swing.updateMatrixWorld(true);
+}
+
+function step(dt) {
+  simTime += dt;
+  const t = simTime;
+  stepPendulum(dt, t);
+  const e = doll.matrixWorld.elements;
+  const tx = (x, y, z, o) => { o[0] = e[0] * x + e[4] * y + e[8] * z + e[12]; o[1] = e[1] * x + e[5] * y + e[9] * z + e[13]; o[2] = e[2] * x + e[6] * y + e[10] * z + e[14]; };
+  const tmp = [0, 0, 0];
+
+  // 1) 머리·목: 인형 강체를 그대로 따름 (형태 유지)
+  for (let k = 0; k < NP; k++) if (!INV[k]) {
+    const o = k * 3;
+    PP[o] = P[o]; PP[o + 1] = P[o + 1]; PP[o + 2] = P[o + 2];
+    tx(LOC[o], LOC[o + 1], LOC[o + 2], tmp); P[o] = tmp[0]; P[o + 1] = tmp[1]; P[o + 2] = tmp[2];
+  }
+
+  // 2) 바람: 삼각형 법선 방향 압력 (상대속도 기반) + 난류
+  WA.fill(0); WC.fill(0);
+  const wx0 = W.eff * W.dirX, wz0 = W.eff * W.dirZ, tb = 0.2 * W.eff + 0.12, CD = 0.1, AMAX = 60, inv3dt = 1 / (3 * dt);
+  for (let q = 0; q < WT.length; q += 3) {
+    const a = WT[q] * 3, b = WT[q + 1] * 3, c = WT[q + 2] * 3;
+    const e1x = P[b] - P[a], e1y = P[b + 1] - P[a + 1], e1z = P[b + 2] - P[a + 2];
+    const e2x = P[c] - P[a], e2y = P[c + 1] - P[a + 1], e2z = P[c + 2] - P[a + 2];
+    let nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+    const nl = Math.hypot(nx, ny, nz); if (nl < 1e-10) continue;
+    nx /= nl; ny /= nl; nz /= nl;
+    const cx = (P[a] + P[b] + P[c]) / 3, cy = (P[a + 1] + P[b + 1] + P[c + 1]) / 3, cz = (P[a + 2] + P[b + 2] + P[c + 2]) / 3;
+    const vx = (P[a] - PP[a] + P[b] - PP[b] + P[c] - PP[c]) * inv3dt;
+    const vy = (P[a + 1] - PP[a + 1] + P[b + 1] - PP[b + 1] + P[c + 1] - PP[c + 1]) * inv3dt;
+    const vz = (P[a + 2] - PP[a + 2] + P[b + 2] - PP[b + 2] + P[c + 2] - PP[c + 2]) * inv3dt;
+    const rx = wx0 + tb * (Math.sin(cy * 2.3 + t * 3.1) + 0.5 * Math.sin(cz * 3.7 - t * 4.3)) - vx;
+    const ry = tb * 0.6 * Math.sin(cx * 2.9 + t * 2.7 + cz) - vy;
+    const rz = wz0 + tb * (Math.sin(cx * 2.1 - t * 3.7) + 0.5 * Math.sin(cy * 4.1 + t * 5.3)) - vz;
+    const dn = nx * rx + ny * ry + nz * rz;
+    const f = clamp(CD * dn * Math.hypot(rx, ry, rz) / W.rho, -AMAX, AMAX);
+    for (const v of [a, b, c]) { WA[v] += f * nx; WA[v + 1] += f * ny; WA[v + 2] += f * nz; WC[v / 3]++; }
+  }
+
+  // 3) Verlet 적분 + 형태 기억(탄성)
+  const dt2 = dt * dt, damp = 1 - W.damp, vmax = 10 * dt, g = G * W.gMul, ks = W.kShape;
+  for (let k = 0; k < NP; k++) if (INV[k]) {
+    const o = k * 3, ic = WC[k] ? 1 / WC[k] : 0;
+    let vx = (P[o] - PP[o]) * damp, vy = (P[o + 1] - PP[o + 1]) * damp, vz = (P[o + 2] - PP[o + 2]) * damp;
+    const vl = Math.hypot(vx, vy, vz); if (vl > vmax) { const s = vmax / vl; vx *= s; vy *= s; vz *= s; }
+    PP[o] = P[o]; PP[o + 1] = P[o + 1]; PP[o + 2] = P[o + 2];
+    P[o] += vx + WA[o] * ic * dt2;
+    P[o + 1] += vy + (WA[o + 1] * ic - g) * dt2;
+    P[o + 2] += vz + WA[o + 2] * ic * dt2;
+    tx(LOC[o], LOC[o + 1], LOC[o + 2], tmp);
+    P[o] += (tmp[0] - P[o]) * ks; P[o + 1] += (tmp[1] - P[o + 1]) * ks; P[o + 2] += (tmp[2] - P[o + 2]) * ks;
+  }
+
+  // 4) 거리 제약 반복 (늘어남은 강하게, 압축은 약하게 → 자연스러운 주름)
+  for (let it = 0; it < Q.iter; it++) {
+    for (let c = 0; c < NC; c++) {
+      const a = CA[c], b = CB[c], ao = a * 3, bo = b * 3;
+      const dx = P[bo] - P[ao], dy = P[bo + 1] - P[ao + 1], dz = P[bo + 2] - P[ao + 2];
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz); if (d < 1e-9) continue;
+      const diff = (d - CR[c]) / d;
+      const wa = INV[a], wb = INV[b], ws = wa + wb;
+      const s = (diff > 0 ? 1 : kComp[CG[c]]) * diff / ws;
+      P[ao] += dx * s * wa; P[ao + 1] += dy * s * wa; P[ao + 2] += dz * s * wa;
+      P[bo] -= dx * s * wb; P[bo + 1] -= dy * s * wb; P[bo + 2] -= dz * s * wb;
+    }
+  }
+
+  // 5) 늘어남·파손 방지: 목 기준 최대 거리(LRA) + 머리/목 충돌 + 최종 길이 상한
+  tx(0, 0, 0, tmp); const hx = tmp[0], hy = tmp[1], hz = tmp[2];
+  tx(0, Y_TIE, 0, tmp); const nx0 = tmp[0], ny0 = tmp[1], nz0 = tmp[2];
+  const HR = RH + 0.02, NRr = R_TIE + 0.03;
+  for (let k = 0; k < NP; k++) if (INV[k]) {
+    const o = k * 3, an = id(nH, segOf[k]) * 3, maxd = (ringS[ringOf[k]] - S_N) * 1.02;
+    let dx = P[o] - P[an], dy = P[o + 1] - P[an + 1], dz = P[o + 2] - P[an + 2];
+    let d = Math.hypot(dx, dy, dz);
+    if (d > maxd) { const s = maxd / d; P[o] = P[an] + dx * s; P[o + 1] = P[an + 1] + dy * s; P[o + 2] = P[an + 2] + dz * s; }
+    dx = P[o] - hx; dy = P[o + 1] - hy; dz = P[o + 2] - hz; d = Math.hypot(dx, dy, dz);
+    if (d < HR && d > 1e-6) { const s = HR / d; P[o] = hx + dx * s; P[o + 1] = hy + dy * s; P[o + 2] = hz + dz * s; }
+    dx = P[o] - nx0; dy = P[o + 1] - ny0; dz = P[o + 2] - nz0; d = Math.hypot(dx, dy, dz);
+    if (d < NRr && d > 1e-6) { const s = NRr / d; P[o] = nx0 + dx * s; P[o + 1] = ny0 + dy * s; P[o + 2] = nz0 + dz * s; }
+  }
+  for (let c = 0; c < NC; c++) {
+    const a = CA[c], b = CB[c], ao = a * 3, bo = b * 3, lim = CR[c] * 1.08;
+    const dx = P[bo] - P[ao], dy = P[bo + 1] - P[ao + 1], dz = P[bo + 2] - P[ao + 2];
+    const d = Math.sqrt(dx * dx + dy * dy + dz * dz); if (d <= lim) continue;
+    const wa = INV[a], wb = INV[b], s = (d - lim) / d / (wa + wb);
+    P[ao] += dx * s * wa; P[ao + 1] += dy * s * wa; P[ao + 2] += dz * s * wa;
+    P[bo] -= dx * s * wb; P[bo + 1] -= dy * s * wb; P[bo + 2] -= dz * s * wb;
+  }
+}
+
+// 초기 위치 배치 후 미리 안정화
+{
+  const e = doll.matrixWorld.elements;
+  for (let k = 0; k < NP; k++) {
+    const o = k * 3, x = LOC[o], y = LOC[o + 1], z = LOC[o + 2];
+    P[o] = PP[o] = e[0] * x + e[4] * y + e[8] * z + e[12];
+    P[o + 1] = PP[o + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+    P[o + 2] = PP[o + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+  }
+  updateWeatherParams(1, 0);
+  for (let i = 0; i < Q.warm; i++) step(1 / 60);
+}
+
+/* ==================== 강수 입자 (순환 알고리즘) ==================== */
+const PB = { minX: -5, maxX: 5, minY: GROUND_Y, maxY: 4, minZ: -2.5, maxZ: 2.5 };
+const rnd = (a, b) => a + Math.random() * (b - a);
+
+// 비: 빗줄기(선분)
+const RMAX = Q.rain;
+const rP = new Float32Array(RMAX * 3), rJ = new Float32Array(RMAX), rLine = new Float32Array(RMAX * 6);
+const rainGeo = new THREE.BufferGeometry();
+rainGeo.setAttribute('position', new THREE.BufferAttribute(rLine, 3).setUsage(THREE.DynamicDrawUsage));
+const rainMat = new THREE.LineBasicMaterial({ color: 0xb8c5d2, transparent: true, opacity: 0.5, depthWrite: false });
+const rain = new THREE.LineSegments(rainGeo, rainMat);
+rain.frustumCulled = false; scene.add(rain);
+
+// 눈: 크기별 원형 입자
+const SMAX = Q.snow;
+const sP = new Float32Array(SMAX * 3), sJ = new Float32Array(SMAX), sPh = new Float32Array(SMAX), sSize = new Float32Array(SMAX), sA = new Float32Array(SMAX);
+const snowGeo = new THREE.BufferGeometry();
+snowGeo.setAttribute('position', new THREE.BufferAttribute(sP, 3).setUsage(THREE.DynamicDrawUsage));
+snowGeo.setAttribute('aSize', new THREE.BufferAttribute(sSize, 1));
+snowGeo.setAttribute('aAlpha', new THREE.BufferAttribute(sA, 1));
+const snowMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false,
+  uniforms: { uScale: { value: 500 }, uSize: { value: 0.04 }, uOpacity: { value: 0 } },
+  vertexShader: `attribute float aSize; attribute float aAlpha; uniform float uScale; uniform float uSize; varying float vA;
+    void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); gl_PointSize = max(1.0, aSize * uSize * uScale / -mv.z);
+    gl_Position = projectionMatrix * mv; vA = aAlpha; }`,
+  fragmentShader: `uniform float uOpacity; varying float vA;
+    void main(){ float d = length(gl_PointCoord - 0.5); float a = 1.0 - smoothstep(0.32, 0.5, d);
+    if (a <= 0.0) discard; gl_FragColor = vec4(vec3(0.96), a * vA * uOpacity); }`,
+});
+const snow = new THREE.Points(snowGeo, snowMat);
+snow.frustumCulled = false; scene.add(snow);
+
+function seedPrecip() {
+  for (let i = 0; i < RMAX; i++) { rP[i * 3] = rnd(PB.minX, PB.maxX); rP[i * 3 + 1] = rnd(PB.minY, PB.maxY); rP[i * 3 + 2] = rnd(PB.minZ, PB.maxZ); rJ[i] = rnd(0.8, 1.2); }
+  for (let i = 0; i < SMAX; i++) { sP[i * 3] = rnd(PB.minX, PB.maxX); sP[i * 3 + 1] = rnd(PB.minY, PB.maxY); sP[i * 3 + 2] = rnd(PB.minZ, PB.maxZ); sJ[i] = rnd(0.7, 1.3); sPh[i] = rnd(0, 6.283); sSize[i] = rnd(0.5, 1.5); sA[i] = rnd(0.55, 1); }
+  snowGeo.attributes.aSize.needsUpdate = snowGeo.attributes.aAlpha.needsUpdate = true;
+}
+// 화면 밖으로 나간 입자를 반대편(바람 상류)으로 되돌려 밀도를 유지
+function recycle(arr, o) {
+  const w = PB.maxX - PB.minX, d = PB.maxZ - PB.minZ, h = PB.maxY - PB.minY;
+  if (arr[o] > PB.maxX) arr[o] -= w * Math.ceil((arr[o] - PB.maxX) / w);
+  else if (arr[o] < PB.minX) arr[o] += w * Math.ceil((PB.minX - arr[o]) / w);
+  if (arr[o + 2] > PB.maxZ) arr[o + 2] -= d; else if (arr[o + 2] < PB.minZ) arr[o + 2] += d;
+  if (arr[o + 1] < PB.minY) { arr[o + 1] += h * Math.ceil((PB.minY - arr[o + 1]) / h); arr[o] = rnd(PB.minX, PB.maxX); arr[o + 2] = rnd(PB.minZ, PB.maxZ); }
+  else if (arr[o + 1] > PB.maxY) arr[o + 1] -= h;
+}
+let particleScale = 1;
+function updatePrecip(dt, t) {
+  const wx = W.eff * W.dirX, wz = W.eff * W.dirZ;
+  // 비
+  const rI = Math.max(0.06, W.rn);
+  const nr = Math.floor(RMAX * particleScale * (0.08 + 0.92 * rI) * W.rainAmt);
+  const fall = 9 + 10 * rI, len = 0.022 + 0.02 * rI;
+  for (let i = 0; i < nr; i++) {
+    const o = i * 3, vx = wx * 0.7, vy = -fall * rJ[i], vz = wz * 0.7;
+    rP[o] += vx * dt; rP[o + 1] += vy * dt; rP[o + 2] += vz * dt;
+    recycle(rP, o);
+    const l = i * 6;
+    rLine[l] = rP[o]; rLine[l + 1] = rP[o + 1]; rLine[l + 2] = rP[o + 2];
+    rLine[l + 3] = rP[o] - vx * len; rLine[l + 4] = rP[o + 1] - vy * len; rLine[l + 5] = rP[o + 2] - vz * len;
+  }
+  rainGeo.setDrawRange(0, nr * 2);
+  rainGeo.attributes.position.needsUpdate = nr > 0;
+  rainMat.opacity = (0.28 + 0.4 * rI) * Math.min(1, W.rainAmt * 1.5);
+  rain.visible = nr > 0;
+  // 눈
+  const sI = Math.max(0.06, W.rn);
+  const ns = Math.floor(SMAX * particleScale * (0.1 + 0.9 * sI) * W.snowAmt);
+  const sf = 0.45 + 0.75 * sI;
+  for (let i = 0; i < ns; i++) {
+    const o = i * 3, sway = Math.sin(t * 1.3 * sJ[i] + sPh[i]) * 0.35;
+    sP[o] += (wx * 0.85 + sway) * dt; sP[o + 1] -= sf * sJ[i] * dt; sP[o + 2] += (wz * 0.85 + Math.cos(t * 0.9 + sPh[i]) * 0.2) * dt;
+    recycle(sP, o);
+  }
+  snowGeo.setDrawRange(0, ns);
+  snowGeo.attributes.position.needsUpdate = ns > 0;
+  snowMat.uniforms.uSize.value = 0.022 + 0.06 * sI;
+  snowMat.uniforms.uOpacity.value = Math.min(1, W.snowAmt * 1.5) * 0.9;
+  snow.visible = ns > 0;
+}
+
+/* ==================== 화면 배치 (PC / 모바일) ==================== */
+function layout() {
+  const w = window.innerWidth, h = window.innerHeight, aspect = w / h;
+  renderer.setPixelRatio(pixelRatio);
+  renderer.setSize(w, h, false);
+  camera.aspect = aspect;
+  const t = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const portrait = aspect < 0.9;
+  const hudFrac = ($('.hud').offsetHeight + 8) / h, topFrac = (portrait ? 84 : 64) / h;
+  const usable = Math.max(0.35, 1 - hudFrac - topFrac);
+  const needH = 1.95, needW = portrait ? 1.75 : 2.1, centerY = 0.08;
+  const dist = Math.max(needH / (t * usable), needW / (t * aspect));
+  const halfH = dist * t;
+  camTarget.set(0, centerY - (hudFrac - topFrac) * halfH, 0);
+  camera.position.set(0, camTarget.y + dist * 0.085, dist);
+  camera.lookAt(camTarget);
+  camera.updateProjectionMatrix();
+  // 매달린 지점은 항상 화면 위쪽 바깥
+  setPivot(Math.max(HEAD_Y + RH + 1.2, camTarget.y + halfH + 0.35));
+  // 강수 범위: 가장 먼 깊이 기준 화면을 덮도록
+  const farHalfH = (dist - PB.minZ) * t;
+  PB.minX = -farHalfH * aspect * 1.08; PB.maxX = -PB.minX;
+  PB.maxY = camTarget.y + farHalfH * 1.05;
+  PB.minY = camTarget.y - farHalfH * 1.05;
+  snowMat.uniforms.uScale.value = (h * pixelRatio) / (2 * t);
+}
+layout();
+seedPrecip();
+let resizeRaf = 0;
+window.addEventListener('resize', () => { cancelAnimationFrame(resizeRaf); resizeRaf = requestAnimationFrame(layout); });
+
+/* ==================== 렌더 루프 + 성능 적응 ==================== */
+const clock = new THREE.Clock();
+let acc = 0, perfT = 0, perfN = 0, perfSlow = 0;
+const SIM_DT = 1 / 60;
+function frame() {
+  const dt = Math.min(clock.getDelta(), 1 / 20);
+  updateWeatherParams(dt, simTime);
+  acc += dt;
+  let n = 0;
+  while (acc >= SIM_DT && n < 3) { step(SIM_DT); acc -= SIM_DT; n++; }
+  if (n === 3) acc = 0;
+  if (n) { posAttr.needsUpdate = true; clothGeo.computeVertexNormals(); }
+  updatePrecip(dt, simTime);
+  renderer.render(scene, camera);
+
+  // 2초마다 평균 프레임 시간을 보고 렌더링 해상도/입자 수를 낮춤
+  perfT += dt; perfN++;
+  if (perfT > 2) {
+    const avg = perfT / perfN;
+    if (avg > 1 / 42 && !document.hidden) {
+      if (++perfSlow >= 1) {
+        if (pixelRatio > 0.85) { pixelRatio = Math.max(0.75, pixelRatio - 0.25); layout(); }
+        else particleScale = Math.max(0.4, particleScale - 0.15);
+        perfSlow = 0;
+      }
+    }
+    perfT = 0; perfN = 0;
+  }
+  requestAnimationFrame(frame);
+}
+
+/* ==================== 상태 / UI ==================== */
+const app = {
+  key: '', proxy: '', keySource: '',
+  grid: null, coords: null, region: undefined,    // undefined: 확인 중, null: 없음
+  live: null, obs: null, liveStatus: ['loading', '준비 중'],
+  mode: 'live', test: { pty: 'clear', rn1: 0, wsd: 0 },
+  refreshTimer: 0, retryTimer: 0, retryN: 0, reqId: 0, locTimer: 0,
+};
+function setStatus(s, text) {
+  const el = $('#status'); el.dataset.s = s; el.querySelector('span').textContent = text;
+}
+function renderStatus() {
+  if (app.mode === 'test') setStatus('test', '테스트 모드');
+  else setStatus(...app.liveStatus);
+}
+function setLiveStatus(s, text) { app.liveStatus = [s, text]; renderStatus(); }
+
+const inRn = $('#in-rn1'), inWs = $('#in-wsd');
+const fmt = (v) => (Math.round(v * 10) / 10).toFixed(1);
+function renderHUD() {
+  const cur = app.mode === 'test' ? app.test : app.live;
+  document.querySelectorAll('.seg button').forEach((b) => b.setAttribute('aria-checked', String(!!cur && b.dataset.pty === cur.pty)));
+  if (document.activeElement !== inRn) inRn.value = cur ? fmt(cur.rn1) : '';
+  if (document.activeElement !== inWs) inWs.value = cur ? fmt(cur.wsd) : '';
+  $('#btn-live').hidden = app.mode !== 'test';
+  $('#i-region').textContent = app.region === undefined ? '위치 확인 중' : app.region || '지역 정보 없음';
+  $('#i-obs').textContent = app.obs || '--';
+  const src = cur || { pty: 'clear', rn1: 0, wsd: 0 };
+  target.pty = src.pty; target.rn1 = src.rn1; target.wsd = src.wsd;
+  const expr = expressionFor(target);
+  if (expr !== currentExpr) { currentExpr = expr; clothMat.map = clothTexture(expr); }
+  renderStatus();
+}
+
+// 테스트 모드: 하단 값을 바꾸면 자동 전환, 즉시 반영
+function enterTest(patch) {
+  if (app.mode !== 'test') {
+    const base = app.live || { pty: 'clear', rn1: 0, wsd: 0 };
+    app.test = { pty: base.pty, rn1: base.rn1, wsd: base.wsd };
+    app.mode = 'test';
+  }
+  Object.assign(app.test, patch);
+  renderHUD();
+}
+document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => enterTest({ pty: b.dataset.pty })));
+function bindNum(input, keyName, max) {
+  input.addEventListener('focus', () => input.select());
+  input.addEventListener('input', () => {
+    const v = parseFloat(input.value);
+    if (Number.isFinite(v)) enterTest({ [keyName]: clamp(v, 0, max) });
+  });
+  input.addEventListener('change', () => { input.blur(); });
+  input.addEventListener('blur', () => renderHUD());
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); });
+}
+bindNum(inRn, 'rn1', RN_MAX);
+bindNum(inWs, 'wsd', WS_MAX);
+$('#btn-live').addEventListener('click', () => {
+  app.mode = 'live';
+  renderHUD();
+  if (!app.live) locate();
+});
+
+// 현재 시각 (한국 표준시) 매초 갱신
+function kst(d = Date.now()) { const k = new Date(d + 9 * 3600e3); return { y: k.getUTCFullYear(), mo: k.getUTCMonth() + 1, d: k.getUTCDate(), h: k.getUTCHours(), mi: k.getUTCMinutes(), s: k.getUTCSeconds() }; }
+function tickClock() { const k = kst(); $('#i-now').textContent = `${k.y}.${pad(k.mo)}.${pad(k.d)} ${pad(k.h)}:${pad(k.mi)}:${pad(k.s)}`; }
+tickClock();
+setInterval(tickClock, 1000);
+
+/* ==================== 위치 → 격자 좌표 ==================== */
+function toGrid(lat, lon) {
+  // 기상청 Lambert Conformal Conic (DFS) 격자 변환
+  const RE = 6371.00877, GRID = 5.0, SLAT1 = 30.0, SLAT2 = 60.0, OLON = 126.0, OLAT = 38.0, XO = 43, YO = 136;
+  const D = Math.PI / 180, re = RE / GRID, s1 = SLAT1 * D, s2 = SLAT2 * D, olon = OLON * D, olat = OLAT * D;
+  let sn = Math.tan(Math.PI * 0.25 + s2 * 0.5) / Math.tan(Math.PI * 0.25 + s1 * 0.5);
+  sn = Math.log(Math.cos(s1) / Math.cos(s2)) / Math.log(sn);
+  let sf = Math.tan(Math.PI * 0.25 + s1 * 0.5); sf = (Math.pow(sf, sn) * Math.cos(s1)) / sn;
+  let ro = Math.tan(Math.PI * 0.25 + olat * 0.5); ro = (re * sf) / Math.pow(ro, sn);
+  let ra = Math.tan(Math.PI * 0.25 + lat * D * 0.5); ra = (re * sf) / Math.pow(ra, sn);
+  let th = lon * D - olon; if (th > Math.PI) th -= 2 * Math.PI; if (th < -Math.PI) th += 2 * Math.PI; th *= sn;
+  return { nx: Math.floor(ra * Math.sin(th) + XO + 0.5), ny: Math.floor(ro - ra * Math.cos(th) + YO + 0.5) };
+}
+
+async function reverseGeocode(lat, lon) {
+  try {
+    const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&accept-language=ko&lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}`);
+    if (!r.ok) throw 0;
+    const a = (await r.json()).address || {};
+    const parts = [a.province || a.state || a.city, a.city !== (a.province || a.state || a.city) ? a.city : null, a.borough || a.county || a.city_district || a.town, a.suburb || a.quarter || a.village || a.neighbourhood]
+      .filter((v, i, arr) => v && arr.indexOf(v) === i);
+    if (parts.length) return parts.slice(0, 3).join(' ');
+  } catch (e) { /* 다음 방법 */ }
+  try {
+    const r = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=ko`);
+    const j = await r.json();
+    const parts = [j.principalSubdivision, j.city, j.locality].filter((v, i, arr) => v && arr.indexOf(v) === i);
+    if (parts.length) return parts.join(' ');
+  } catch (e) { /* 실패 */ }
+  return null;
+}
+
+function noLocation(msg) {
+  app.grid = null; app.region = null; app.live = null; app.obs = null;
+  setLiveStatus('error', msg);
+  renderHUD();
+}
+let permWatched = false;
+function locate() {
+  clearTimeout(app.locTimer);
+  if (!('geolocation' in navigator) || !window.isSecureContext) {
+    noLocation('위치 정보를 사용할 수 없는 환경입니다 (HTTPS 필요)');
+    return;
+  }
+  if (!app.grid) setLiveStatus('loading', '위치 확인 중');
+  navigator.geolocation.getCurrentPosition(onPosition, onPositionError, { enableHighAccuracy: false, timeout: 15000, maximumAge: 10 * 60e3 });
+}
+async function onPosition(pos) {
+  const { latitude: lat, longitude: lon } = pos.coords;
+  const grid = toGrid(lat, lon);
+  const moved = !app.grid || app.grid.nx !== grid.nx || app.grid.ny !== grid.ny;
+  app.grid = grid; app.coords = { lat, lon };
+  if (moved || !app.region) {
+    if (moved) app.region = undefined;
+    renderHUD();
+    reverseGeocode(lat, lon).then((name) => { app.region = name || `격자 ${grid.nx}, ${grid.ny}`; renderHUD(); });
+  }
+  fetchWeather();
+}
+function onPositionError(err) {
+  if (err.code === 1) {
+    noLocation('위치 권한이 거부되었습니다');
+    // 사용자가 브라우저 설정에서 권한을 허용하면 자동으로 다시 시도
+    if (!permWatched && navigator.permissions?.query) {
+      permWatched = true;
+      navigator.permissions.query({ name: 'geolocation' }).then((p) => { p.onchange = () => { if (p.state === 'granted') locate(); }; }).catch(() => {});
+    }
+  } else {
+    noLocation(err.code === 3 ? '위치 확인 시간 초과 · 30초 후 재시도' : '위치를 확인할 수 없습니다 · 30초 후 재시도');
+    app.locTimer = setTimeout(locate, 30000);
+  }
+}
+
+/* ==================== 기상청 초단기실황 API ==================== */
+const API = 'https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst';
+class ApiError extends Error { constructor(msg, kind) { super(msg); this.kind = kind; } }
+
+function baseDT(back) {
+  // 매시 정시 생성, 10분 이후 제공 → 여유를 두고 15분 전이면 이전 시각 사용
+  const k = new Date(Date.now() + 9 * 3600e3);
+  const h = (k.getUTCMinutes() < 15 ? 1 : 0) + back;
+  const b = new Date(k.getTime() - h * 3600e3);
+  return { date: `${b.getUTCFullYear()}${pad(b.getUTCMonth() + 1)}${pad(b.getUTCDate())}`, time: `${pad(b.getUTCHours())}00` };
+}
+const encKey = (k) => (k.includes('%') ? k : encodeURIComponent(k));
+
+async function requestNcst(back) {
+  const { date, time } = baseDT(back);
+  const q = { base_date: date, base_time: time, nx: app.grid.nx, ny: app.grid.ny };
+  let url;
+  if (app.proxy) {
+    const u = new URL(app.proxy);
+    Object.entries(q).forEach(([k, v]) => u.searchParams.set(k, v));
+    url = u.toString();
+  } else {
+    url = `${API}?serviceKey=${encKey(app.key)}&pageNo=1&numOfRows=10&dataType=JSON&` + new URLSearchParams(q).toString();
+  }
+  const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 12000);
+  let res, text;
+  try { res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' }); text = await res.text(); }
+  catch (e) { throw new ApiError(e.name === 'AbortError' ? '응답 시간 초과' : '네트워크 연결 실패', 'net'); }
+  finally { clearTimeout(to); }
+  let j;
+  try { j = JSON.parse(text); }
+  catch {
+    // 인증 오류 등은 JSON 요청에도 XML로 응답함
+    const m = text.match(/<returnAuthMsg>([^<]+)/) || text.match(/<errMsg>([^<]+)/) || text.match(/<resultMsg>([^<]+)/);
+    const msg = m ? m[1] : `HTTP ${res.status}`;
+    throw new ApiError(msg, /KEY|AUTH|REGISTERED/i.test(msg) ? 'auth' : 'api');
+  }
+  if (j.error) throw new ApiError(j.error, res.status === 403 ? 'auth' : 'api');
+  const h = j.response?.header;
+  if (!h) throw new ApiError(`HTTP ${res.status}`, 'api');
+  if (h.resultCode === '03') return { noData: true };
+  if (h.resultCode !== '00') throw new ApiError(h.resultMsg || `오류 ${h.resultCode}`, /^(20|30|31|32|33)$/.test(h.resultCode) ? 'auth' : 'api');
+  const items = j.response.body?.items?.item || [];
+  const v = {}; items.forEach((it) => { v[it.category] = it.obsrValue; });
+  return { v, date, time };
+}
+
+const parseRN = (s) => {
+  if (s == null) return 0;
+  s = String(s);
+  if (/없음/.test(s)) return 0;
+  const m = s.match(/[\d.]+/); if (!m) return 0;
+  const n = parseFloat(m[0]);
+  return /미만/.test(s) ? n * 0.5 : n;
+};
+const ptyOf = (code) => { const c = parseInt(code, 10); return [3, 7].includes(c) ? 'snow' : [1, 2, 5, 6].includes(c) ? 'rain' : 'clear'; };
+
+async function fetchWeather() {
+  clearTimeout(app.retryTimer);
+  if (!app.grid) return;
+  if (!app.proxy && !app.key) { setLiveStatus('error', '인증키가 필요합니다'); showKeyBox(); return; }
+  const { nx, ny } = app.grid;
+  if (nx < 1 || nx > 149 || ny < 1 || ny > 253) { app.live = null; app.obs = null; setLiveStatus('error', '기상청 관측 범위 밖의 지역입니다'); renderHUD(); return; }
+  const rid = ++app.reqId;
+  setLiveStatus('loading', '기상 데이터 수신 중');
+  try {
+    let r = await requestNcst(0);
+    if (r.noData) r = await requestNcst(1);
+    if (r.noData) throw new ApiError('관측 자료가 아직 없습니다', 'api');
+    if (rid !== app.reqId) return;
+    app.live = { pty: ptyOf(r.v.PTY), rn1: clamp(parseRN(r.v.RN1), 0, RN_MAX), wsd: clamp(parseFloat(r.v.WSD) || 0, 0, WS_MAX) };
+    app.obs = `${r.date.slice(4, 6)}.${r.date.slice(6, 8)} ${r.time.slice(0, 2)}:${r.time.slice(2)}`;
+    app.lastOk = Date.now(); app.retryN = 0;
+    setLiveStatus('ok', '실시간');
+    renderHUD();
+    scheduleRefresh();
+  } catch (e) {
+    if (rid !== app.reqId) return;
+    if (e.kind === 'auth' && app.keySource === 'input') {
+      localStorage.removeItem('teru.serviceKey');
+      app.key = '';
+      showKeyBox('인증키가 올바르지 않습니다: ' + e.message);
+      setLiveStatus('error', '인증키 오류');
+      return;
+    }
+    const wait = [10, 20, 40, 60, 120, 300][Math.min(app.retryN++, 5)];
+    retryCountdown(e.kind === 'auth' ? '인증 오류' : 'API 연결 실패', wait);
+  }
+}
+function retryCountdown(label, sec) {
+  clearTimeout(app.retryTimer);
+  const tick = () => {
+    if (sec <= 0) { fetchWeather(); return; }
+    setLiveStatus('error', `${label} · ${sec}초 후 재시도`);
+    sec--; app.retryTimer = setTimeout(tick, 1000);
+  };
+  tick();
+}
+// 초단기실황 제공 주기(매시)에 맞춰 1시간마다 갱신 — 다음 정시 15분에 위치부터 다시 확인
+function scheduleRefresh() {
+  clearTimeout(app.refreshTimer);
+  const k = new Date(Date.now() + 9 * 3600e3);
+  const m = k.getUTCMinutes(), s = k.getUTCSeconds();
+  const min = m < 15 ? 15 - m : 75 - m;
+  app.refreshTimer = setTimeout(locate, Math.max(30e3, min * 60e3 - s * 1e3 + 5e3));
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && app.lastOk && Date.now() - app.lastOk > 65 * 60e3) locate();
+  clock.getDelta();
+});
+
+/* ==================== 인증키 입력창 (키·프록시 모두 없을 때만) ==================== */
+function showKeyBox(err) {
+  const box = $('#keybox'), e = $('#key-err');
+  e.hidden = !err; e.textContent = err || '';
+  box.hidden = false;
+  setTimeout(() => $('#key-in').focus(), 50);
+}
+$('#keyform').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const k = $('#key-in').value.trim();
+  if (!k) return;
+  try { localStorage.setItem('teru.serviceKey', k); } catch (e) {}
+  app.key = k; app.keySource = 'input';
+  $('#keybox').hidden = true;
+  if (app.grid) fetchWeather(); else locate();
+});
+
+/* ==================== 시작 ==================== */
+app.proxy = String(window.PROXY_URL || '').trim();
+app.key = String(window.SERVICE_KEY || '').trim();
+app.keySource = app.key ? 'code' : '';
+if (!app.proxy && !app.key) {
+  let saved = '';
+  try { saved = localStorage.getItem('teru.serviceKey') || ''; } catch (e) {}
+  if (saved) { app.key = saved; app.keySource = 'input'; }
+  else showKeyBox();
+}
+renderHUD();
+requestAnimationFrame(frame);
+locate();     // 접속 즉시 위치 권한 요청 → 격자 변환 → API 호출
+</script>
+</body>
+</html>
